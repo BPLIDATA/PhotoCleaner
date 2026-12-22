@@ -4,7 +4,12 @@ android {
     namespace 'com.example.photocleaner'
     compileSdk 34
     signingConfigs {
-        fixed { storeFile file("../photocleaner.keystore"); storePassword "photocleaner"; keyAlias "photocleaner"; keyPassword "photocleaner" }
+        fixed {
+            storeFile file(System.getenv("KEYSTORE_FILE") ?: "../photocleaner.keystore")
+            storePassword System.getenv("KEYSTORE_PASSWORD") ?: "photocleaner"
+            keyAlias System.getenv("KEY_ALIAS") ?: "photocleaner"
+            keyPassword System.getenv("KEY_PASSWORD") ?: "photocleaner"
+        }
     }
     defaultConfig { applicationId "com.example.photocleaner"; minSdk 24; targetSdk 33; versionCode runNo; versionName "1.${runNo}" }
     buildTypes { debug { signingConfig signingConfigs.fixed } }

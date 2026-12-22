@@ -54,7 +54,10 @@ object Updater {
                 val f = File(a.getExternalFilesDir(null), "update.apk")
                 val c = URL(url).openConnection() as HttpURLConnection
                 c.connectTimeout = 15000; c.readTimeout = 30000
+                if (c.responseCode != 200) throw java.io.IOException("HTTP ${c.responseCode}")
+                val expected = c.contentLength.toLong()
                 c.inputStream.use { i -> f.outputStream().use { o -> i.copyTo(o) } }
+                if (expected > 0 && f.length() != expected) throw java.io.IOException("ไฟล์มาไม่ครบ")
                 a.runOnUiThread {
                     val uri = FileProvider.getUriForFile(a, "${a.packageName}.fileprovider", f)
                     a.startActivity(Intent(Intent.ACTION_VIEW)

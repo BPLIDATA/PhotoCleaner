@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
@@ -17,15 +18,40 @@ import android.os.Environment
 import android.os.IBinder
 import android.provider.MediaStore
 import java.io.File
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class CleanerService : Service() {
     companion object {
+        private val cleanLock = Any()   // กันสองรอบลบซ้อนกันตอนกดหยุดแล้วเริ่มใหม่ทันที
+        private const val DELETE_THREADS = 4
+        private const val CHECK_EVERY_MS = 3_000L
+        private const val SETTLE_MS = 5_000L   // ไฟล์ต้องนิ่งอย่างน้อยเท่านี้จึงลบได้
         @Volatile var appVisible = false
         @Volatile var instance: CleanerService? = null
     }
     private var bubble: ImageView? = null
     private val ui = Handler(Looper.getMainLooper())
     @Volatile private var running = false
+    private var worker: Thread? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    // กัน CPU หลับตอนปิดจอ (เฉพาะเมื่อผู้ใช้เปิดตัวเลือกนี้)
+    fun updateWakeLock() {
+        val want = getSharedPreferences("cfg", MODE_PRIVATE).getBoolean("awake", false)
+        if (want && wakeLock == null) {
+            wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhotoCleaner:clean").apply { setReferenceCounted(false); acquire() }
+        } else if (!want) releaseWakeLock()
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+    }
     private var total = 0
     private var lastUpdCheck = 0L
     private var lastRun = ""
@@ -46,17 +72,19 @@ class CleanerService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(1, notif("เริ่มทำงาน..."))
         instance = this
+        updateWakeLock()
         showBubble(!appVisible)
         if (!running) {
             running = true
-            Thread {
+            worker = Thread {
                 while (running) {
-                    val msg = try { clean() } catch (e: Exception) { "error: ${e.message}" }
+                    val msg = try { synchronized(cleanLock) { clean() } } catch (e: Exception) { "error: ${e.message}" }
+                    if (!running) break   // กดหยุดแล้ว ไม่ต้องเด้งการแจ้งเตือนกลับมาอีก
                     getSystemService(NotificationManager::class.java).notify(1, notif(msg))
                     if (System.currentTimeMillis() - lastUpdCheck > 3L * 3600 * 1000) { lastUpdCheck = System.currentTimeMillis(); checkUpdate() }
-                    try { Thread.sleep(10_000) } catch (_: InterruptedException) {}
+                    try { Thread.sleep(CHECK_EVERY_MS) } catch (_: InterruptedException) {}
                 }
-            }.start()
+            }.also { it.start() }
         }
         return START_STICKY
     }
@@ -108,26 +136,38 @@ class CleanerService : Service() {
         val names = dir.list() ?: return "อ่านโฟลเดอร์ไม่ได้ (ไม่มีสิทธิ์?): $path"
         val count = names.count { it.substringAfterLast('.', "").lowercase() in exts }
         if (count <= n) return "พบ $count รูป (จะลบเมื่อเกิน $n) ลบสะสม $total\n$path" + (if (lastRun.isEmpty()) "" else "\n$lastRun")
-        val files = dir.listFiles { f -> f.isFile && f.extension.lowercase() in exts }
-            ?: return "อ่านโฟลเดอร์ไม่ได้ (ไม่มีสิทธิ์?): $path"
         val now = System.currentTimeMillis()
-        // อ่านเวลาแก้ไขของแต่ละไฟล์แค่ครั้งเดียว (เดิมอ่านซ้ำหลายล้านครั้งตอนจัดเรียง ช้ามากเมื่อรูปเป็นหมื่น)
-        val stamped = files.map { Pair(it, it.lastModified()) }
-        val sorted = (if (newest) stamped.sortedByDescending { it.second } else stamped.sortedBy { it.second }).map { it.first }
-        val t0 = System.currentTimeMillis()
-        val deleted = ArrayList<String>()
-        var fail = 0
-        var firstFail: File? = null
-        for (f in sorted.take(n)) {
-            if (now - f.lastModified() < 5000) continue
-            if (tryDelete(f)) deleted.add(f.absolutePath) else { fail++; if (firstFail == null) firstFail = f }
+        val t0 = now
+        val pool = Executors.newFixedThreadPool(DELETE_THREADS)
+        // อ่านเวลาแก้ไขไฟล์ละครั้งเดียว พร้อมกันหลายเธรด (ใช้รายชื่อที่อ่านมาแล้ว ไม่สแกนโฟลเดอร์ซ้ำ)
+        val stamped = pool.invokeAll(names.filter { it.substringAfterLast('.', "").lowercase() in exts }
+            .map { name -> Callable { val f = File(dir, name); Pair(f, f.lastModified()) } }).map { it.get() }
+        val settled = stamped.filter { it.second > 0 && now - it.second >= SETTLE_MS }
+        if (settled.size < n) {
+            pool.shutdown()
+            return "พบ $count รูป รอไฟล์ใหม่เขียนเสร็จก่อนลบ | ลบสะสม $total\n$path"
         }
-        total += deleted.size
-        p.edit().putLong("totDel", p.getLong("totDel", 0) + deleted.size)
-            .putLong("totFail", p.getLong("totFail", 0) + fail).apply()
+        val sorted = if (newest) settled.sortedByDescending { it.second } else settled.sortedBy { it.second }
+        val targets = sorted.take(n).map { it.first }
+        val okCount = AtomicInteger()
+        val failCount = AtomicInteger()
+        val firstFailRef = AtomicReference<File?>(null)
+        for (f in targets) pool.execute {
+            if (!running || f.isDirectory) return@execute   // กดหยุด หรือเป็นโฟลเดอร์ = ข้าม
+            if (tryDelete(f)) okCount.incrementAndGet()
+            else { failCount.incrementAndGet(); firstFailRef.compareAndSet(null, f) }
+        }
+        pool.shutdown()
+        var done = false
+        while (!done) done = try { pool.awaitTermination(1, TimeUnit.HOURS) } catch (_: InterruptedException) { false }
+        val ok = okCount.get()
+        val fail = failCount.get()
+        val firstFail = firstFailRef.get()
+        total += ok
+        Stats.add(this, ok.toLong(), fail.toLong())
         val secs = String.format(java.util.Locale.US, "%.1f", (System.currentTimeMillis() - t0) / 1000.0)
-        lastRun = "ล่าสุด: ลบ ${deleted.size} รูป ใช้ $secs วินาที"
-        var msg = "ลบรอบนี้ ${deleted.size} ล้มเหลว $fail ใช้ $secs วินาที | ลบสะสม $total\n$path"
+        lastRun = "ล่าสุด: ลบ $ok รูป ใช้ $secs วินาที"
+        var msg = "ลบรอบนี้ $ok ล้มเหลว $fail ใช้ $secs วินาที | ลบสะสม $total\n$path"
         if (fail > 0 && firstFail != null) {
             val allFiles = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager().toString() else "n/a"
             msg += "\nAPI=${Build.VERSION.SDK_INT} allFiles=$allFiles canWrite=${firstFail.canWrite()} dirWrite=${dir.canWrite()}"
@@ -182,6 +222,6 @@ class CleanerService : Service() {
         bubble = null
     }
 
-    override fun onDestroy() { running = false; instance = null; removeBubble(); super.onDestroy() }
+    override fun onDestroy() { running = false; worker?.interrupt(); releaseWakeLock(); instance = null; removeBubble(); super.onDestroy() }
     override fun onBind(i: Intent?): IBinder? = null
 }

@@ -18,6 +18,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import java.io.File
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private lateinit var banner: TextView
@@ -54,6 +56,11 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             }
         }
+        val awakeCb = CheckBox(this).apply { text = "ทำงานต่อเนื่องตอนปิดจอ (ใช้แบตมากขึ้น)"; isChecked = p.getBoolean("awake", false) }
+        awakeCb.setOnCheckedChangeListener { _, on ->
+            p.edit().putBoolean("awake", on).apply()
+            CleanerService.instance?.updateWakeLock()
+        }
         val delName = EditText(this).apply { hint = "ชื่อโฟลเดอร์ที่จะลบ เช่น Screenshots" }
         val delBtn = Button(this).apply { text = "ค้นหาแล้วลบทั้งโฟลเดอร์" }
         val autoBtn = Button(this).apply { text = "ลบโฟลเดอร์ success + fail ทั้งหมด" }
@@ -62,7 +69,7 @@ class MainActivity : Activity() {
         root.addView(path); root.addView(find)
         root.addView(label("ลบทุกกี่รูป (เช่น 1000)")); root.addView(n)
         root.addView(label("เลือกรูปที่จะลบ")); root.addView(grp)
-        root.addView(start); root.addView(stop); root.addView(bubbleCb); root.addView(status)
+        root.addView(start); root.addView(stop); root.addView(bubbleCb); root.addView(awakeCb); root.addView(status)
         root.addView(label("──────── ลบทั้งโฟลเดอร์ (ถาวร) ────────"))
         root.addView(delName); root.addView(delBtn); root.addView(autoBtn)
 
@@ -125,12 +132,26 @@ class MainActivity : Activity() {
             if (!File(path.text.toString().trim()).isDirectory) {
                 Toast.makeText(this, "ไม่พบโฟลเดอร์นี้ ลองกดค้นหาโฟลเดอร์", Toast.LENGTH_LONG).show(); return@setOnClickListener
             }
-            p.edit().putString("path", path.text.toString().trim()).putInt("n", v)
-                .putBoolean("newest", grp.checkedRadioButtonId == 1).putBoolean("enabled", true).apply()
-            val i = Intent(this, CleanerService::class.java)
-            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
-            status.text = "สถานะ: ทำงานอยู่"
-            askBattery()
+            val dirPath = path.text.toString().trim()
+            val newest = grp.checkedRadioButtonId == 1
+            start.isEnabled = false   // กันกดซ้ำระหว่างนับรูป
+            Thread {
+                val count = countImages(File(dirPath))
+                runOnUiThread {
+                    start.isEnabled = true
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    AlertDialog.Builder(this).setTitle("ยืนยันเริ่มลบรูป?")
+                        .setMessage("$dirPath\n\nตอนนี้มี $count รูป\nเมื่อเกิน $v รูป จะลบรูป${if (newest) "ใหม่ล่าสุด" else "เก่าสุด"} $v รูป\n\nลบถาวร กู้คืนไม่ได้")
+                        .setPositiveButton("เริ่มเลย") { _, _ ->
+                            p.edit().putString("path", dirPath).putInt("n", v)
+                                .putBoolean("newest", newest).putBoolean("enabled", true).apply()
+                            val i = Intent(this, CleanerService::class.java)
+                            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+                            status.text = "สถานะ: ทำงานอยู่"
+                            askBattery()
+                        }.setNegativeButton("ยกเลิก", null).show()
+                }
+            }.start()
         }
         stop.setOnClickListener {
             p.edit().putBoolean("enabled", false).apply()
@@ -152,6 +173,7 @@ class MainActivity : Activity() {
         h.removeCallbacks(tick); h.post(tick)
         if (TrashService.hasPending(this)) TrashService.start(this)   // ลบต่อจากครั้งก่อนที่ค้างอยู่
         Updater.check(this) { latest, url ->
+            if (isFinishing || isDestroyed) return@check   // หน้าถูกปิดไปแล้ว กันแอปเด้ง
             if (url == null) {
                 banner.visibility = View.GONE
             } else {
@@ -228,12 +250,12 @@ class MainActivity : Activity() {
                     val adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
                     AlertDialog.Builder(this).setTitle("เลือกโฟลเดอร์")
                         .setAdapter(adapter) { _, i -> onPick(found[i]) }.show()
-                    Thread {
-                        for (k in found.indices) {
-                            val c = countImages(File(found[k]))
-                            runOnUiThread { labels[k] = "${found[k]}  ($c รูป)"; adapter.notifyDataSetChanged() }
-                        }
-                    }.start()
+                    val pool = Executors.newFixedThreadPool(4)
+                    for (k in found.indices) pool.execute {
+                        val c = countImages(File(found[k]))
+                        runOnUiThread { labels[k] = "${found[k]}  ($c รูป)"; adapter.notifyDataSetChanged() }
+                    }
+                    pool.shutdown()
                 }
             }
         }.start()
@@ -276,7 +298,10 @@ class MainActivity : Activity() {
                 roots.add(Environment.getExternalStorageDirectory())
                 File("/storage").list()?.filter { it != "emulated" && it != "self" }?.forEach { roots.add(File("/storage/$it")) }
                 for (r in roots) findAuto(r, 0, found, deadline)
-                infos = found.map { val (i, a) = countAll(File(it)); "$it\n   รูป $i | ไฟล์ทั้งหมด $a" }
+                val pool = Executors.newFixedThreadPool(4)
+                infos = pool.invokeAll(found.map { path -> Callable {
+                    val (i, a) = countAll(File(path)); "$path\n   รูป $i | ไฟล์ทั้งหมด $a" } }).map { it.get() }
+                pool.shutdown()
             } catch (e: Exception) { err = e.message ?: e.javaClass.simpleName }
             runOnUiThread {
                 btn.text = oldText
@@ -311,38 +336,11 @@ class MainActivity : Activity() {
         }
     }
 
-    // ลบโฟลเดอร์ตามรายการ (ไม่สั่งสแกนแกลเลอรี เพื่อความเร็ว) แล้วบอกจำนวนและเวลาที่ใช้
+    // ส่งให้ TrashService ลบในพื้นหลัง: ย่อหรือปิดหน้าแอปได้ ถ้าถูกระบบปิดกลางคันจะลบต่อเมื่อเปิดแอปอีกครั้ง
     private fun runPurge(paths: List<String>) {
-        val wait = AlertDialog.Builder(this).setMessage("กำลังลบ ... อย่าปิดแอป (ไฟล์เยอะอาจใช้เวลาสักครู่)").setCancelable(false).create()
-        wait.show()
-        Thread {
-            val t0 = System.currentTimeMillis()
-            val st = LongArray(4)   // [0]=ไฟล์ที่ลบ [1]=รูปที่ลบ [2]=ลบไม่ได้ [3]=โฟลเดอร์ที่ลบไม่หมด
-            for (path in paths) purge(File(path), st)
-            val p = getSharedPreferences("cfg", MODE_PRIVATE)
-            p.edit().putLong("totDel", p.getLong("totDel", 0) + st[1])
-                .putLong("totFail", p.getLong("totFail", 0) + st[2]).apply()
-            val secs = String.format(java.util.Locale.US, "%.1f", (System.currentTimeMillis() - t0) / 1000.0)
-            runOnUiThread {
-                try { wait.dismiss() } catch (_: Exception) {}
-                val msg = "ลบแล้ว ${st[0]} ไฟล์ (เป็นรูป ${st[1]})\nลบไม่ได้ ${st[2]} ไฟล์\nใช้เวลา $secs วินาที" +
-                    (if (st[3] > 0) "\nมี ${st[3]} โฟลเดอร์ที่ลบไม่หมด" else "")
-                AlertDialog.Builder(this).setTitle("ผลการลบ").setMessage(msg).setPositiveButton("ตกลง", null).show()
-            }
-        }.start()
-    }
-
-    private fun purge(dir: File, st: LongArray) {
-        val names = dir.list() ?: return
-        for (nm in names) {
-            val f = File(dir, nm)
-            if (!nm.contains('.') && f.isDirectory) { purge(f, st); continue }
-            if (f.delete()) {
-                st[0]++
-                if (nm.substringAfterLast('.', "").lowercase() in exts) st[1]++
-            } else if (f.isDirectory) purge(f, st) else st[2]++
-        }
-        if (!dir.delete()) st[3]++
+        paths.forEach { TrashService.add(this, it) }
+        TrashService.start(this)
+        Toast.makeText(this, "เริ่มลบในพื้นหลังแล้ว ดูความคืบหน้าได้ที่แถบแจ้งเตือน", Toast.LENGTH_LONG).show()
     }
 
     // นับรูป/ไฟล์ทั้งหมดจากรายชื่อไฟล์อย่างเดียว (ไม่อ่านรายละเอียดทีละไฟล์ จึงเร็ว)
@@ -350,13 +348,10 @@ class MainActivity : Activity() {
         var imgs = 0; var all = 0
         val names = d.list() ?: return Pair(0, 0)
         for (nm in names) {
-            if (nm.contains('.')) {
-                all++
-                if (nm.substringAfterLast('.', "").lowercase() in exts) imgs++
-            } else {
-                val f = File(d, nm)
-                if (f.isDirectory) { val (i, a) = countAll(f); imgs += i; all += a } else all++
-            }
+            val ext = nm.substringAfterLast('.', "").lowercase()
+            if (ext in exts) { all++; imgs++; continue }   // ไฟล์รูป ไม่ต้องถามระบบซ้ำ (เร็ว)
+            val f = File(d, nm)
+            if (f.isDirectory) { val (i, a) = countAll(f); imgs += i; all += a } else all++
         }
         return Pair(imgs, all)
     }
